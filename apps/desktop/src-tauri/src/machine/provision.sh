@@ -41,6 +41,76 @@ if [ "$(cat /etc/machine-info 2>/dev/null || true)" != "$machine_info" ]; then
   echo "$machine_info" | sudo tee /etc/machine-info >/dev/null
   restart_t3=1
 fi
+python3 -I - <<'BOAT_MEMORY_PY'
+"""Pin local memory settings on a Boat home before launching agents (Python 3.11+)."""
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import tomllib
+
+
+def pin_codex(text):
+    expected = tomllib.loads(text)
+    features = expected.setdefault("features", {})
+    if features.get("memories") is False:
+        return text
+    features["memories"] = False
+    # Keep comments, ordering and other tables. Reject unsupported layouts before writing.
+    header = re.search(r"(?m)^[ \t]*\[\s*features\s*\][ \t]*(?:#.*)?$", text)
+    if not header:
+        result = text + ("\n" if text else "") + "[features]\nmemories = false\n"
+    else:
+        start = header.end()
+        tail = text[start:]
+        section = re.split(r"(?m)^[ \t]*\[", tail, maxsplit=1)[0]
+        updated, count = re.subn(r"(?m)^([ \t]*memories[ \t]*=[ \t]*)true\b", r"\g<1>false", section)
+        result = text[:start] + (updated if count else "\nmemories = false" + section) + tail[len(section):]
+    if tomllib.loads(result) != expected:
+        raise ValueError("Cannot safely pin Codex memories")
+    return result
+
+
+def pin_claude(text):
+    settings = json.loads(text)
+    if settings.get("autoMemoryEnabled") is False:
+        return text
+    settings["autoMemoryEnabled"] = False
+    return json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
+
+
+def main():
+    changes = []
+    for folder, name, default, pin in [
+        (".codex", "config.toml", "", pin_codex),
+        (".claude", "settings.json", "{}", pin_claude),
+    ]:
+        path = Path.home() / folder / name
+        if path.is_symlink() or path.parent.is_symlink():
+            raise SystemExit(f"Refusing symlink at {path} or its parent")
+        original = path.read_text(encoding="utf-8") if path.exists() else default
+        updated = pin(original)
+        if updated != original:
+            changes.append((path, updated))
+    for path, updated in changes:
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as tmp:
+            tmp.write(updated)
+        os.replace(tmp.name, path)
+
+
+if __name__ == "__main__":
+    main()
+BOAT_MEMORY_PY
+
+dropin="$units/t3code.service.d/30-auto-memory.conf"
+mkdir -p "$(dirname "$dropin")"
+policy=$'[Service]\nEnvironment=CLAUDE_CODE_DISABLE_AUTO_MEMORY=1'
+if [ "$(cat "$dropin" 2>/dev/null || true)" != "$policy" ]; then
+  printf '%s\n' "$policy" > "$dropin"
+  restart_t3=1
+fi
 "$t3" service install --allow-downgrade >/dev/null
 systemctl --user daemon-reload
 systemctl --user is-active --quiet t3code.service || restart_t3=1
